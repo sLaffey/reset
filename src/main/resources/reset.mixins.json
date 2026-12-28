@@ -1,0 +1,17 @@
+{
+    "required": true,
+    "package": "dev.laffey.reset.mixin",
+    "compatibilityLevel": "JAVA_25",
+    "mixins": [
+        "MinecraftServerAccessor",
+        "PlayerListAccessor",
+        "PlayerChunkSenderAccessor",
+        "ServerGamePacketListenerImplAccessor"
+    ],
+    "injectors": {
+        "defaultRequire": 1
+    },
+    "overwrites": {
+        "requireAnnotations": true
+    }
+}
