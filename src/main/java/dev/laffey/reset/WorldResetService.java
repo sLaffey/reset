@@ -1,7 +1,9 @@
 package dev.laffey.reset;
 
+import com.mojang.authlib.GameProfile;
 import dev.laffey.reset.mixin.MinecraftServerAccessor;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLevelEvents;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -9,8 +11,12 @@ import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.clock.ServerClockManager;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.WorldOptions;
+import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.ServerLevelData;
@@ -33,100 +39,147 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 /**
- * Performs an in-place hot reset of all dimensions with a fresh random seed.
+ * Performs a fast in-place hot reset of all dimensions using precomputed worldgen state
+ * and two-phase player respawn.
  */
 public final class WorldResetService {
-    private static final int MAX_CHUNK_DRAIN_TICKS = 2000;
     private static final String PLAYER_DAT_SUFFIX = ".dat";
+    private static final ThreadLocal<Boolean> DISCARDING_OLD_LEVELS = ThreadLocal.withInitial(() -> false);
+    private static final ThreadLocal<NextWorldPrecomputer.PrecomputedWorld> ACTIVE_PRECOMPUTED = new ThreadLocal<>();
 
     private WorldResetService() {
     }
 
+    public static boolean isDiscardingOldLevels() {
+        return DISCARDING_OLD_LEVELS.get();
+    }
+
+    public static NextWorldPrecomputer.PrecomputedWorld getActivePrecomputed() {
+        return ACTIVE_PRECOMPUTED.get();
+    }
+
     /**
-     * Executes the 12-step world reset pipeline.
+     * Executes the fast hot world reset pipeline.
      *
      * @return the newly generated world seed
      */
     public static long resetWorld(MinecraftServer server, boolean keepInventory) {
+        long startNanos = System.nanoTime();
         MinecraftServerAccessor accessor = (MinecraftServerAccessor) server;
         LevelStorageSource.LevelStorageAccess storageSource = accessor.reset$getStorageSource();
         ResetWorldState state = ResetWorldState.get(server);
         WorldGenSettings oldSettings = accessor.reset$getWorldGenSettings();
         long oldSeed = oldSettings.options().seed();
 
-        // Step 1: Pick a strictly different random seed.
-        long newSeed = nextDistinctSeed(oldSeed);
+        // Step 1-2: Reuse precomputed next world state or compute synchronously as fallback.
+        NextWorldPrecomputer.PrecomputedWorld precomputed = NextWorldPrecomputer.consumeIfValid(oldSeed);
+        if (precomputed == null) {
+            try {
+                precomputed = NextWorldPrecomputer.computeSynchronously(server, oldSeed);
+            } catch (RuntimeException exception) {
+                ResetMod.LOGGER.warn("Synchronous precompute fallback failed; continuing without cache", exception);
+            }
+        }
+        long newSeed = precomputed != null ? precomputed.seed() : nextDistinctSeed(oldSeed);
 
-        // Step 2: Snapshot offline player UUIDs from playerdata so returning players are migrated.
+        // Step 3: Snapshot offline player UUIDs from playerdata so returning players are migrated.
         Set<UUID> diskUuids = scanPlayerDataUuids(storageSource.getLevelPath(LevelResource.PLAYER_DATA_DIR));
         state.markUnknownPlayersAsGeneration(diskUuids, state.getGeneration());
 
-        // Step 3: Detach online players and snapshot inventory/XP if keepInventory is enabled.
+        // Step 4: Phase 1 detach — flush standard "Loading terrain" screen immediately.
         List<PlayerResetHelper.DetachedPlayerSnapshot> snapshots =
                 PlayerResetHelper.detachOnlinePlayers(server, keepInventory);
         boolean playersDetached = true;
 
         try {
-            // Step 4: Unload, drain chunk tasks, and close all active dimensions.
+            // Step 5: Close all old dimensions without flushing discarded chunks/entities/saved data.
             Map<ResourceKey<Level>, ServerLevel> levels = accessor.reset$getLevels();
             Map<ResourceKey<Level>, ServerLevel> oldLevels = new LinkedHashMap<>(levels);
             List<ResourceKey<Level>> oldDimensionKeys = new ArrayList<>(oldLevels.keySet());
 
-            for (Map.Entry<ResourceKey<Level>, ServerLevel> entry : oldLevels.entrySet()) {
-                ServerLevel oldLevel = entry.getValue();
-                ServerLevelEvents.UNLOAD.invoker().onLevelUnload(server, oldLevel);
-                ServerChunkCache chunkSource = oldLevel.getChunkSource();
-                chunkSource.deactivateTicketsOnClosing();
-                drainChunkTasks(entry.getKey(), chunkSource);
-                oldLevel.close();
+            DISCARDING_OLD_LEVELS.set(true);
+            try {
+                for (ServerLevel oldLevel : oldLevels.values()) {
+                    ServerLevelEvents.UNLOAD.invoker().onLevelUnload(server, oldLevel);
+                    ServerChunkCache chunkSource = oldLevel.getChunkSource();
+                    chunkSource.deactivateTicketsOnClosing();
+                    oldLevel.close();
+                }
+            } finally {
+                DISCARDING_OLD_LEVELS.set(false);
             }
             levels.clear();
 
-            // Step 5: Delete old dimension storage strictly under <world>/dimensions/.
+            // Step 6: Delete old dimension storage strictly under <world>/dimensions/.
             Path worldRoot = storageSource.getLevelPath(LevelResource.ROOT).toAbsolutePath().normalize();
             Path dimensionsRoot = worldRoot.resolve("dimensions").normalize();
             deleteDimensionData(storageSource, oldDimensionKeys, dimensionsRoot);
 
-            // Step 6: Replace WorldGenSettings with the new seed and flush SavedDataStorage.
+            // Step 7: Replace WorldGenSettings with the new seed and flush SavedDataStorage.
             WorldOptions newOptions = oldSettings.options().withSeed(OptionalLong.of(newSeed));
             WorldGenSettings newSettings = new WorldGenSettings(newOptions, oldSettings.dimensions());
             accessor.reset$setWorldGenSettings(newSettings);
             server.getDataStorage().set(WorldGenSettings.TYPE, newSettings);
             server.getDataStorage().saveAndJoin();
 
-            // Step 7: Reset overworld game time and initialization flag so spawn/world re-initializes.
+            // Step 8: Reset overworld time and apply precomputed spawn if available.
             ServerLevelData overworldData = server.getWorldData().overworldData();
             overworldData.setGameTime(0L);
-            overworldData.setInitialized(false);
+            if (precomputed != null) {
+                overworldData.setSpawn(LevelData.RespawnData.of(
+                        Level.OVERWORLD, precomputed.overworldSpawnPos(), 0.0f, 0.0f));
+                overworldData.setInitialized(true);
+            } else {
+                overworldData.setInitialized(false);
+            }
 
-            // Step 8: Recreate levels, apply difficulty, prepare spawn chunks, and refresh respawn data.
-            accessor.reset$createLevels();
-            accessor.reset$forceDifficulty();
-            accessor.reset$prepareLevels();
+            // Step 9: Recreate levels with precomputed RandomState/StructureState active on this thread.
+            ACTIVE_PRECOMPUTED.set(precomputed);
+            try {
+                accessor.reset$createLevels();
+                accessor.reset$forceDifficulty();
+                accessor.reset$prepareLevels();
+                accessor.reset$updateEffectiveRespawnData();
+            } finally {
+                ACTIVE_PRECOMPUTED.remove();
+            }
+
+            // Step 10: Load only the spawn chunk and refine spawn Y against the real surface heightmap.
+            ServerLevel newOverworld = server.overworld();
+            BlockPos candidate = newOverworld.getRespawnData().pos();
+            LevelChunk spawnChunk = newOverworld.getChunk(candidate.getX() >> 4, candidate.getZ() >> 4);
+            BlockPos finalSpawnPos = refineSpawnPosInChunk(newOverworld, spawnChunk, candidate);
+            overworldData.setSpawn(LevelData.RespawnData.of(Level.OVERWORLD, finalSpawnPos, 0.0f, 0.0f));
             accessor.reset$updateEffectiveRespawnData();
 
-            // Step 9: Reset weather and all world clocks.
+            // Step 11: Reset weather and all world clocks.
             server.setWeatherParameters(0, 0, false, false);
             resetWorldClocks(server);
 
-            // Step 10: Advance reset generation and reset periodic timer.
+            // Step 12: Advance reset generation and reset periodic timer.
             long nextRemaining = ResetConfig.get().periodicResetEnabled
                     ? Math.max(ResetConfig.MIN_INTERVAL_SECONDS, ResetConfig.get().resetIntervalSeconds) * 1000L
                     : -1L;
             state.recordReset(keepInventory, nextRemaining);
 
-            // Step 11: Respawn detached players into the new overworld.
-            ServerLevel newOverworld = server.overworld();
+            // Step 13: Phase 2 respawn — push spawn chunk batch immediately and refresh keep-alive.
             PlayerResetHelper.respawnOnlinePlayers(
-                    server, newOverworld, snapshots, keepInventory, state.getGeneration());
+                    server, newOverworld, spawnChunk, snapshots, keepInventory, state.getGeneration());
             playersDetached = false;
 
-            // Step 12: Persist everything to disk.
-            server.saveEverything(true, false, false);
+            // Step 14: Lightweight metadata save without full chunk region compression.
+            GameProfile spProfile = server.getSingleplayerProfile();
+            storageSource.saveDataTag(server.getWorldData(), spProfile == null ? null : spProfile.id());
+            server.getDataStorage().saveAndJoin();
+            server.getPlayerList().saveAll();
 
+            // Step 15: Schedule background precomputation for the following reset.
+            NextWorldPrecomputer.schedulePrecompute(server, newSeed);
+
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
             ResetMod.LOGGER.info(
-                    "World reset complete: generation={}, seed={}, keepInventory={}, respawnedPlayers={}",
-                    state.getGeneration(), newSeed, keepInventory, snapshots.size());
+                    "World reset complete: generation={}, seed={}, keepInventory={}, respawnedPlayers={}, elapsedMs={}",
+                    state.getGeneration(), newSeed, keepInventory, snapshots.size(), elapsedMs);
             return newSeed;
         } catch (IOException | RuntimeException exception) {
             if (playersDetached && !snapshots.isEmpty()) {
@@ -143,12 +196,64 @@ public final class WorldResetService {
         }
     }
 
-    private static long nextDistinctSeed(long oldSeed) {
+    public static long nextDistinctSeed(long oldSeed) {
         long candidate = WorldOptions.randomSeed();
         while (candidate == oldSeed) {
             candidate = WorldOptions.randomSeed();
         }
         return candidate;
+    }
+
+    private static BlockPos refineSpawnPosInChunk(ServerLevel level, LevelChunk chunk, BlockPos candidate) {
+        int candidateLocalX = candidate.getX() & 15;
+        int candidateLocalZ = candidate.getZ() & 15;
+        int candidateY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, candidateLocalX, candidateLocalZ) + 1;
+        if (isSafeStandSpot(level, chunk, candidate.getX(), candidateY, candidate.getZ())) {
+            return new BlockPos(candidate.getX(), candidateY, candidate.getZ());
+        }
+
+        int minBlockX = chunk.getPos().getMinBlockX();
+        int minBlockZ = chunk.getPos().getMinBlockZ();
+        for (int localZ = 0; localZ < 16; localZ++) {
+            for (int localX = 0; localX < 16; localX++) {
+                int worldX = minBlockX + localX;
+                int worldZ = minBlockZ + localZ;
+                int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, localX, localZ) + 1;
+                if (isSafeStandSpot(level, chunk, worldX, y, worldZ)) {
+                    return new BlockPos(worldX, y, worldZ);
+                }
+            }
+        }
+
+        int fallbackY = Math.max(level.getSeaLevel() + 1, candidateY);
+        return new BlockPos(candidate.getX(), fallbackY, candidate.getZ());
+    }
+
+    private static boolean isSafeStandSpot(
+            ServerLevel level,
+            LevelChunk chunk,
+            int worldX,
+            int y,
+            int worldZ
+    ) {
+        int minY = level.getMinY();
+        int maxExclusiveY = minY + level.getHeight();
+        if (y - 1 < minY || y + 1 >= maxExclusiveY) {
+            return false;
+        }
+        BlockPos belowPos = new BlockPos(worldX, y - 1, worldZ);
+        BlockPos feetPos = new BlockPos(worldX, y, worldZ);
+        BlockPos headPos = new BlockPos(worldX, y + 1, worldZ);
+        BlockState below = chunk.getBlockState(belowPos);
+        BlockState feet = chunk.getBlockState(feetPos);
+        BlockState head = chunk.getBlockState(headPos);
+        return !below.isAir()
+                && below.getFluidState().isEmpty()
+                && !below.getCollisionShape(level, belowPos).isEmpty()
+                && feet.getFluidState().isEmpty()
+                && feet.getCollisionShape(level, feetPos).isEmpty()
+                && head.getFluidState().isEmpty()
+                && head.getCollisionShape(level, headPos).isEmpty();
     }
 
     private static Set<UUID> scanPlayerDataUuids(Path playerDataDir) {
@@ -176,19 +281,6 @@ public final class WorldResetService {
             ResetMod.LOGGER.warn("Failed to scan player data directory {}", playerDataDir, exception);
         }
         return uuids;
-    }
-
-    private static void drainChunkTasks(ResourceKey<Level> dimensionKey, ServerChunkCache chunkSource) {
-        int ticks = 0;
-        while (chunkSource.chunkMap.hasWork() && ticks < MAX_CHUNK_DRAIN_TICKS) {
-            chunkSource.tick(() -> true, false);
-            ticks++;
-        }
-        if (chunkSource.chunkMap.hasWork()) {
-            ResetMod.LOGGER.warn(
-                    "Chunk map for {} still reported pending work after {} drain ticks",
-                    dimensionKey.identifier(), ticks);
-        }
     }
 
     private static void deleteDimensionData(

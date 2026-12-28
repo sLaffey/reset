@@ -23,7 +23,7 @@
 ./gradlew runGametest
 ```
 
-自动化测试集位于 `src/gametest/java/dev/laffey/reset/gametest/ResetGameTests.java`，共包含 **17** 项自动化服务端测试用例：
+自动化测试集位于 `src/gametest/java/dev/laffey/reset/gametest/ResetGameTests.java`，共包含 **19** 项自动化服务端测试用例：
 
 | 模块 | 数量 | 测试用例 |
 | --- | --- | --- |
@@ -33,6 +33,7 @@
 | 管理员命令（`ResetCommand`） | 1 | `commands_configure_status_timer_reload_and_reject_invalid` |
 | 离线玩家迁移（`PlayerResetHelper`） | 3 | `offline_migration_new_player_keeps_inventory`、`offline_migration_outdated_player_wipes_when_keep_inventory_false`、`offline_migration_outdated_player_preserves_when_keep_inventory_true` |
 | 在线玩家分离与重生（`PlayerResetHelper`） | 2 | `online_detach_and_respawn_same_dimension_wipe`、`online_detach_and_respawn_cross_dimension_keep_inventory` |
+| 预计算与重置标记（`NextWorldPrecomputer` / `WorldResetService`） | 2 | `precomputer_computes_valid_world_and_consumes_once`、`world_reset_discarding_flag_defaults_false` |
 
 > 说明：GameTest 覆盖配置读写、状态序列化、计时与倒计时逻辑、命令校验、离线迁移以及在线玩家分离/重生数据包流程，不会直接调用破坏性的全维度重建；完整世界重置流程由下方专用服务器验收脚本验证。
 
@@ -76,7 +77,7 @@ RESET_JAVA_HOME=<Java 25 目录> ./scripts/verify-server.sh
 
 - 两轮日志中均包含 `World Reset initialized`；
 - 两轮日志中均未出现 Mixin 应用失败（`Mixin apply.*fail`）、`InjectionError` 或 `Encountered an unexpected exception`；
-- 第一轮成功完成手动重置（`generation=1`）与定期自动重置（`generation=2`），且每次种子均发生变化；
+- 第一轮日志中包含后台预计算完成记录，并成功完成手动重置（`generation=1`）与定期自动重置（`generation=2`），每次种子均发生变化且日志记录重置耗时（`elapsedMs`）；
 - 第二轮重启后 `generation=2`、种子及全部配置项与第一轮保存结果一致；
 - 脚本退出码为 `0`，输出 `verify-server: PASS`，且无残留服务端进程。
 
@@ -85,10 +86,10 @@ RESET_JAVA_HOME=<Java 25 目录> ./scripts/verify-server.sh
 由于自动化测试和控制台脚本不包含真实客户端渲染过程，建议在发布前使用原版客户端进行一次手动检查：
 
 1. **单人世界验证**：
-   - 在单人集成服务器中执行 `/reset now false`，确认玩家回到新主世界出生点、周围区块正常加载、无旧区块残留画面、物品栏与经验已清空、生命值与饥饿值已恢复。
-   - 携带物品与经验后执行 `/reset now true`，确认玩家传送到新世界出生点且物品栏、末影箱、选中槽位与经验均完整保留。
+   - 在单人集成服务器中执行 `/reset now false`，确认触发后立即进入标准 `Loading terrain` 加载界面，完成后玩家回到新主世界出生点、出生点区块立即加载且无旧区块残留画面、物品栏与经验已清空、生命值与饥饿值已恢复。
+   - 携带物品与经验后执行 `/reset now true`，确认立即进入加载界面，完成后玩家位于新世界出生点且物品栏、末影箱、选中槽位与经验均完整保留。
 2. **多人服务器与维度切换验证**：
-   - 使用原版客户端连接专用服务器，分别在主世界与下界触发重置，确认客户端画面正常刷新且不断开连接。
+   - 使用原版客户端连接专用服务器，分别在主世界与下界触发重置，确认客户端立即进入加载界面、完成后出生点区块立即加载、画面正常刷新且不断开连接。
    - 在倒计时阈值内观察快捷栏上方提示文案，确认大于 `10` 秒为金色、最后 `10` 秒为红色。
    - 让一名玩家在重置前离线、另一名玩家在线触发重置，随后让离线玩家重新进入服务器，确认其被传送至新出生点并按最近一次重置的 `keepInventory` 设置处理物品栏与经验。
    - 重置完成后确认新加入的玩家物品栏未被误清空。

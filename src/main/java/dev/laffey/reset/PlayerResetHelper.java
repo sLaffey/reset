@@ -3,15 +3,20 @@ package dev.laffey.reset;
 import com.mojang.authlib.GameProfile;
 import dev.laffey.reset.mixin.PlayerChunkSenderAccessor;
 import dev.laffey.reset.mixin.PlayerListAccessor;
+import dev.laffey.reset.mixin.ServerCommonPacketListenerImplAccessor;
 import dev.laffey.reset.mixin.ServerGamePacketListenerImplAccessor;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDefaultSpawnPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
+import net.minecraft.network.protocol.game.CommonPlayerSpawnInfo;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkTrackingView;
@@ -20,6 +25,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.players.PlayerList;
+import net.minecraft.util.Util;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.player.Inventory;
@@ -28,11 +34,13 @@ import net.minecraft.world.inventory.PlayerEnderChestContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.WorldData;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -115,13 +123,16 @@ public final class PlayerResetHelper {
     }
 
     /**
-     * Detaches all online players from their current levels and captures snapshots for recreation.
+     * Phase 1: Detaches all online players, immediately sends respawn packets so clients enter
+     * the standard "Loading terrain" screen and drop the old client level, and captures snapshots.
      */
     public static List<DetachedPlayerSnapshot> detachOnlinePlayers(MinecraftServer server, boolean keepInventory) {
         PlayerList playerList = server.getPlayerList();
         PlayerListAccessor playerListAccessor = (PlayerListAccessor) playerList;
         List<ServerPlayer> online = List.copyOf(playerListAccessor.reset$getPlayers());
         List<DetachedPlayerSnapshot> snapshots = new ArrayList<>(online.size());
+        ServerLevel overworld = server.overworld();
+        ServerLevel transitLevel = pickTransitLevel(server, Level.OVERWORLD);
 
         for (ServerPlayer player : online) {
             dismountAndClose(player);
@@ -149,14 +160,47 @@ public final class PlayerResetHelper {
                 clearPlayerInventoryAndXp(player);
             }
 
+            ResourceKey<Level> oldDimension = player.level().dimension();
+            GameType currentGameMode = player.gameMode.getGameModeForPlayer();
+            Optional<GameType> previousGameMode = Optional.ofNullable(player.gameMode.getPreviousGameModeForPlayer());
+            CommonPlayerSpawnInfo overworldInfo = new CommonPlayerSpawnInfo(
+                    overworld.dimensionTypeRegistration(),
+                    Level.OVERWORLD,
+                    currentGameMode,
+                    previousGameMode,
+                    overworld.isFlat(),
+                    Optional.empty(),
+                    0,
+                    overworld.getSeaLevel()
+            );
+
+            ServerGamePacketListenerImpl connection = player.connection;
+            if (oldDimension.equals(Level.OVERWORLD) && transitLevel != null) {
+                CommonPlayerSpawnInfo transitInfo = new CommonPlayerSpawnInfo(
+                        transitLevel.dimensionTypeRegistration(),
+                        transitLevel.dimension(),
+                        currentGameMode,
+                        previousGameMode,
+                        transitLevel.isFlat(),
+                        Optional.empty(),
+                        0,
+                        transitLevel.getSeaLevel()
+                );
+                connection.send(new ClientboundRespawnPacket(transitInfo, (byte) 0));
+            }
+            connection.send(new ClientboundRespawnPacket(overworldInfo, (byte) 0));
+            // Same-dimension trailing respawn switches the client screen to Reason.OTHER ("Loading terrain").
+            connection.send(new ClientboundRespawnPacket(overworldInfo, (byte) 0));
+            ((ServerCommonPacketListenerImplAccessor) connection).reset$getConnection().flushChannel();
+
             DetachedPlayerSnapshot snapshot = new DetachedPlayerSnapshot(
                     player.getGameProfile(),
                     player.clientInformation(),
-                    player.connection,
+                    connection,
                     player.getId(),
-                    player.gameMode.getGameModeForPlayer(),
+                    currentGameMode,
                     player.getMainArm(),
-                    player.level().dimension(),
+                    oldDimension,
                     savedInventory,
                     selectedSlot,
                     savedEnderChest,
@@ -166,7 +210,7 @@ public final class PlayerResetHelper {
             );
             snapshots.add(snapshot);
 
-            clearChunkSender(player.connection);
+            clearChunkSender(connection);
             player.level().removePlayerImmediately(player, Entity.RemovalReason.CHANGED_DIMENSION);
             playerListAccessor.reset$getPlayers().remove(player);
             playerListAccessor.reset$getPlayersByUUID().remove(player.getUUID());
@@ -176,11 +220,13 @@ public final class PlayerResetHelper {
     }
 
     /**
-     * Recreates detached players in the newly generated overworld and resyncs client state.
+     * Phase 2: Recreates detached players in the newly generated overworld, resyncs client state,
+     * pushes the spawn chunk batch immediately, refreshes keep-alive state, and flushes the channel.
      */
     public static void respawnOnlinePlayers(
             MinecraftServer server,
             ServerLevel newOverworld,
+            LevelChunk spawnChunk,
             List<DetachedPlayerSnapshot> snapshots,
             boolean keepInventory,
             int newGeneration
@@ -190,12 +236,12 @@ public final class PlayerResetHelper {
         ResetWorldState state = ResetWorldState.get(server);
         LevelData.RespawnData respawnData = newOverworld.getRespawnData();
         WorldData worldData = server.getWorldData();
-        ServerLevel transitLevel = pickTransitLevel(server, newOverworld.dimension());
 
         for (DetachedPlayerSnapshot snapshot : snapshots) {
             ServerPlayer newPlayer = new ServerPlayer(server, newOverworld, snapshot.profile(), snapshot.clientInfo());
-            newPlayer.connection = snapshot.connection();
-            snapshot.connection().player = newPlayer;
+            ServerGamePacketListenerImpl connection = snapshot.connection();
+            newPlayer.connection = connection;
+            connection.player = newPlayer;
             newPlayer.setId(snapshot.entityId());
             newPlayer.setMainArm(snapshot.mainArm());
             newPlayer.setGameMode(snapshot.gameType());
@@ -237,26 +283,18 @@ public final class PlayerResetHelper {
                     respawnData.yaw(), respawnData.pitch());
             newPlayer.initInventoryMenu();
 
-            // Force clients staying in the same dimension to purge stale chunks via a transit respawn packet.
-            if (snapshot.oldDimension().equals(newOverworld.dimension()) && transitLevel != null) {
-                snapshot.connection().send(
-                        new ClientboundRespawnPacket(newPlayer.createCommonSpawnInfo(transitLevel), (byte) 0));
-            }
-            snapshot.connection().send(
-                    new ClientboundRespawnPacket(newPlayer.createCommonSpawnInfo(newOverworld), (byte) 0));
-
-            clearChunkSender(snapshot.connection());
-            ((ServerGamePacketListenerImplAccessor) snapshot.connection()).reset$restartClientLoadTimerAfterRespawn();
+            clearChunkSender(connection);
+            ((ServerGamePacketListenerImplAccessor) connection).reset$restartClientLoadTimerAfterRespawn();
             newPlayer.setChunkTrackingView(ChunkTrackingView.EMPTY);
-            snapshot.connection().teleport(
+            connection.teleport(
                     newPlayer.getX(), newPlayer.getY(), newPlayer.getZ(),
                     newPlayer.getYRot(), newPlayer.getXRot());
-            snapshot.connection().resetPosition();
+            connection.resetPosition();
 
-            snapshot.connection().send(new ClientboundSetDefaultSpawnPositionPacket(respawnData));
-            snapshot.connection().send(new ClientboundChangeDifficultyPacket(
+            connection.send(new ClientboundSetDefaultSpawnPositionPacket(respawnData));
+            connection.send(new ClientboundChangeDifficultyPacket(
                     worldData.getDifficulty(), worldData.isDifficultyLocked()));
-            snapshot.connection().send(new ClientboundSetExperiencePacket(
+            connection.send(new ClientboundSetExperiencePacket(
                     newPlayer.experienceProgress, newPlayer.totalExperience, newPlayer.experienceLevel));
             newPlayer.onUpdateAbilities();
             newPlayer.sendPostEffects();
@@ -270,6 +308,21 @@ public final class PlayerResetHelper {
             playerList.sendActivePlayerEffects(newPlayer);
             playerList.sendAllPlayerInfo(newPlayer);
             newPlayer.inventoryMenu.broadcastFullState();
+
+            if (spawnChunk != null) {
+                PlayerChunkSenderAccessor chunkSender = (PlayerChunkSenderAccessor) connection.chunkSender;
+                chunkSender.reset$getPendingChunks().remove(spawnChunk.getPos().pack());
+                chunkSender.reset$setUnacknowledgedBatches(chunkSender.reset$getUnacknowledgedBatches() + 1);
+                connection.send(ClientboundChunkBatchStartPacket.INSTANCE);
+                connection.send(new ClientboundLevelChunkWithLightPacket(
+                        spawnChunk, newOverworld.getLightEngine(), null, null));
+                connection.send(new ClientboundChunkBatchFinishedPacket(1));
+            }
+
+            ServerCommonPacketListenerImplAccessor common = (ServerCommonPacketListenerImplAccessor) connection;
+            common.reset$setKeepAliveTime(Util.getMillis());
+            common.reset$setKeepAlivePending(false);
+            common.reset$getConnection().flushChannel();
 
             state.markPlayerGeneration(newPlayer.getUUID(), newGeneration);
             newPlayer.sendSystemMessage(Component.literal(

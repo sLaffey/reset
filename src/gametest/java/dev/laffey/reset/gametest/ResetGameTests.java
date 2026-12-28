@@ -2,11 +2,14 @@ package dev.laffey.reset.gametest;
 
 import com.mojang.authlib.GameProfile;
 import com.mojang.serialization.DataResult;
+import dev.laffey.reset.NextWorldPrecomputer;
 import dev.laffey.reset.PlayerResetHelper;
 import dev.laffey.reset.ResetConfig;
 import dev.laffey.reset.ResetManager;
 import dev.laffey.reset.ResetWorldState;
+import dev.laffey.reset.WorldResetService;
 import dev.laffey.reset.mixin.PlayerChunkSenderAccessor;
+import dev.laffey.reset.mixin.ServerCommonPacketListenerImplAccessor;
 import io.netty.channel.embedded.EmbeddedChannel;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.fabricmc.loader.api.FabricLoader;
@@ -22,12 +25,17 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -40,9 +48,11 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.storage.LevelData;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -50,6 +60,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -535,6 +546,9 @@ public class ResetGameTests {
             chunkSender.reset$getPendingChunks().add(ChunkPos.pack(1, 0));
             chunkSender.reset$setUnacknowledgedBatches(3);
 
+            // Drain outbound packets generated during spawn before measuring Phase 1 detach packets.
+            channel.outboundMessages().clear();
+
             List<PlayerResetHelper.DetachedPlayerSnapshot> snapshots =
                     PlayerResetHelper.detachOnlinePlayers(server, false);
 
@@ -545,18 +559,37 @@ public class ResetGameTests {
                     "detach 后 unacknowledgedBatches 应归零");
             helper.assertTrue(oldPlayer.containerMenu == oldPlayer.inventoryMenu, "detach 后非背包容器应已关闭");
 
-            // Drain outbound packets generated during spawn/detach before measuring respawn packets.
+            List<ClientboundRespawnPacket> detachRespawns = drainRespawnPackets(channel);
+            helper.assertValueEqual(detachRespawns.size(), 3,
+                    "同维度 detach 应立即发出 3 个 ClientboundRespawnPacket（中转 + 主世界 + 主世界）");
+            helper.assertFalse(Level.OVERWORLD.equals(detachRespawns.get(0).commonPlayerSpawnInfo().dimension()),
+                    "第 1 个 respawn 包应为非主世界中转维度");
+            helper.assertTrue(Level.OVERWORLD.equals(detachRespawns.get(1).commonPlayerSpawnInfo().dimension()),
+                    "第 2 个 respawn 包目标应为 Level.OVERWORLD");
+            ClientboundRespawnPacket lastDetachRespawn = detachRespawns.get(2);
+            helper.assertTrue(Level.OVERWORLD.equals(lastDetachRespawn.commonPlayerSpawnInfo().dimension()),
+                    "第 3 个 respawn 包目标应为 Level.OVERWORLD");
+            helper.assertTrue(lastDetachRespawn.commonPlayerSpawnInfo().lastDeathLocation().equals(Optional.empty()),
+                    "末个 respawn 包的 lastDeathLocation 应为空");
+
+            LevelChunk spawnChunk = overworld.getChunk(
+                    overworld.getRespawnData().pos().getX() >> 4,
+                    overworld.getRespawnData().pos().getZ() >> 4);
+            ((ServerCommonPacketListenerImplAccessor) oldPlayer.connection).reset$setKeepAlivePending(true);
             channel.outboundMessages().clear();
 
-            PlayerResetHelper.respawnOnlinePlayers(server, overworld, snapshots, false, 4);
+            PlayerResetHelper.respawnOnlinePlayers(server, overworld, spawnChunk, snapshots, false, 4);
 
-            List<ClientboundRespawnPacket> respawnPackets = drainRespawnPackets(channel);
-            helper.assertValueEqual(respawnPackets.size(), 2,
-                    "同维度重生应连续发出 2 个 ClientboundRespawnPacket（中转 + 主世界）");
-            helper.assertFalse(Level.OVERWORLD.equals(respawnPackets.get(0).commonPlayerSpawnInfo().dimension()),
-                    "第 1 个 respawn 包应为非主世界中转维度");
-            helper.assertTrue(Level.OVERWORLD.equals(respawnPackets.get(1).commonPlayerSpawnInfo().dimension()),
-                    "第 2 个 respawn 包目标应为 Level.OVERWORLD");
+            List<Object> respawnOutbound = drainOutboundPackets(channel);
+            List<ClientboundRespawnPacket> respawnPackets = filterPackets(respawnOutbound, ClientboundRespawnPacket.class);
+            helper.assertValueEqual(respawnPackets.size(), 0, "阶段 2 respawn 不应再发送 ClientboundRespawnPacket");
+            assertSpawnChunkBatchSent(helper, respawnOutbound, "同维度阶段 2 respawn");
+            helper.assertValueEqual(chunkSender.reset$getUnacknowledgedBatches(), 1,
+                    "阶段 2 立即下发出生点区块后 unacknowledgedBatches 应为 1");
+            helper.assertFalse(chunkSender.reset$getPendingChunks().contains(spawnChunk.getPos().pack()),
+                    "pendingChunks 不应包含已立即下发的出生点区块");
+            helper.assertFalse(readKeepAlivePending(oldPlayer.connection),
+                    "阶段 2 respawn 后 keepAlivePending 应被重置为 false");
 
             ServerPlayer newPlayer = oldPlayer.connection.player;
             trackedPlayers.clear();
@@ -603,21 +636,38 @@ public class ResetGameTests {
             oldPlayer.getInventory().setSelectedSlot(4);
             setPersonalRespawnAndDirtyVitals(oldPlayer, helper.absolutePos(new BlockPos(6, 65, 6)));
 
+            // Drain outbound packets generated during spawn/teleport before measuring Phase 1 detach packets.
+            channel.outboundMessages().clear();
+
             List<PlayerResetHelper.DetachedPlayerSnapshot> snapshots =
                     PlayerResetHelper.detachOnlinePlayers(server, true);
+
+            List<ClientboundRespawnPacket> detachRespawns = drainRespawnPackets(channel);
+            helper.assertValueEqual(detachRespawns.size(), 2,
+                    "跨维度 detach 应立即发出 2 个 ClientboundRespawnPacket（主世界 + 主世界）");
+            for (int i = 0; i < detachRespawns.size(); i++) {
+                ClientboundRespawnPacket packet = detachRespawns.get(i);
+                helper.assertTrue(Level.OVERWORLD.equals(packet.commonPlayerSpawnInfo().dimension()),
+                        "跨维度 detach 第 " + (i + 1) + " 个 respawn 包目标应为 Level.OVERWORLD");
+                helper.assertTrue(packet.commonPlayerSpawnInfo().lastDeathLocation().equals(Optional.empty()),
+                        "跨维度 detach 第 " + (i + 1) + " 个 respawn 包 lastDeathLocation 应为空");
+            }
 
             // Mutate oldPlayer inventory after detach to verify snapshot deep copy isolation.
             oldPlayer.getInventory().setItem(0, new ItemStack(Items.DIRT, 1));
             oldPlayer.getEnderChestInventory().setItem(0, ItemStack.EMPTY);
 
+            LevelChunk spawnChunk = overworld.getChunk(
+                    overworld.getRespawnData().pos().getX() >> 4,
+                    overworld.getRespawnData().pos().getZ() >> 4);
             channel.outboundMessages().clear();
 
-            PlayerResetHelper.respawnOnlinePlayers(server, overworld, snapshots, true, 5);
+            PlayerResetHelper.respawnOnlinePlayers(server, overworld, spawnChunk, snapshots, true, 5);
 
-            List<ClientboundRespawnPacket> respawnPackets = drainRespawnPackets(channel);
-            helper.assertValueEqual(respawnPackets.size(), 1, "跨维度重生应只发出 1 个 ClientboundRespawnPacket");
-            helper.assertTrue(Level.OVERWORLD.equals(respawnPackets.get(0).commonPlayerSpawnInfo().dimension()),
-                    "跨维度 respawn 包目标应为 Level.OVERWORLD");
+            List<Object> respawnOutbound = drainOutboundPackets(channel);
+            List<ClientboundRespawnPacket> respawnPackets = filterPackets(respawnOutbound, ClientboundRespawnPacket.class);
+            helper.assertValueEqual(respawnPackets.size(), 0, "跨维度阶段 2 respawn 不应再发送 ClientboundRespawnPacket");
+            assertSpawnChunkBatchSent(helper, respawnOutbound, "跨维度阶段 2 respawn");
 
             ServerPlayer newPlayer = oldPlayer.connection.player;
             trackedPlayers.clear();
@@ -645,6 +695,66 @@ public class ResetGameTests {
         } finally {
             cleanupPlayersAndState(server, trackedPlayers, stateBackup);
         }
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------
+    // 7. NextWorldPrecomputer & WorldResetService flags
+    // ------------------------------------------------------------------
+
+    @GameTest(maxTicks = 40)
+    public void precomputer_computes_valid_world_and_consumes_once(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        ServerLevel overworld = server.overworld();
+        long currentSeed = server.getWorldGenSettings().options().seed();
+        try {
+            NextWorldPrecomputer.onServerStopping();
+
+            NextWorldPrecomputer.PrecomputedWorld precomputed =
+                    NextWorldPrecomputer.computeSynchronously(server, currentSeed);
+            helper.assertTrue(precomputed != null, "computeSynchronously 应返回非空结果");
+            helper.assertTrue(precomputed.seed() != currentSeed, "预计算种子应与当前种子不同");
+
+            Map<ResourceKey<Level>, NextWorldPrecomputer.PrecomputedDimension> dims = precomputed.dimensions();
+            helper.assertTrue(dims.containsKey(Level.OVERWORLD), "预计算维度应包含主世界");
+            helper.assertTrue(dims.containsKey(Level.NETHER), "预计算维度应包含下界");
+            helper.assertTrue(dims.containsKey(Level.END), "预计算维度应包含末地");
+            for (Map.Entry<ResourceKey<Level>, NextWorldPrecomputer.PrecomputedDimension> entry : dims.entrySet()) {
+                NextWorldPrecomputer.PrecomputedDimension dim = entry.getValue();
+                helper.assertTrue(dim.randomState() != null, entry.getKey() + " 的 randomState 应非空");
+                helper.assertTrue(dim.structureState() != null, entry.getKey() + " 的 structureState 应非空");
+            }
+
+            BlockPos spawnPos = precomputed.overworldSpawnPos();
+            helper.assertTrue(spawnPos != null, "overworldSpawnPos 应非空");
+            int minY = overworld.getMinY();
+            int maxExclusiveY = minY + overworld.getHeight();
+            helper.assertTrue(spawnPos.getY() >= minY && spawnPos.getY() < maxExclusiveY,
+                    "overworldSpawnPos Y=" + spawnPos.getY() + " 应在主世界高度范围 [" + minY + ", " + maxExclusiveY + ") 内");
+
+            NextWorldPrecomputer.schedulePrecompute(server, currentSeed);
+            NextWorldPrecomputer.PrecomputedWorld consumed = NextWorldPrecomputer.consumeIfValid(currentSeed);
+            helper.assertTrue(consumed != null, "schedulePrecompute 后首次 consumeIfValid 应返回非空结果");
+            helper.assertTrue(consumed.seed() != currentSeed, "消费到的预计算种子应与当前种子不同");
+            helper.assertTrue(NextWorldPrecomputer.consumeIfValid(currentSeed) == null,
+                    "预计算结果被消费后再次调用 consumeIfValid 应返回 null");
+
+            NextWorldPrecomputer.schedulePrecompute(server, currentSeed);
+            NextWorldPrecomputer.onServerStopping();
+            helper.assertTrue(NextWorldPrecomputer.consumeIfValid(currentSeed) == null,
+                    "onServerStopping 后 consumeIfValid 应返回 null");
+        } finally {
+            NextWorldPrecomputer.onServerStopping();
+        }
+        helper.succeed();
+    }
+
+    @GameTest(maxTicks = 20)
+    public void world_reset_discarding_flag_defaults_false(GameTestHelper helper) {
+        helper.assertFalse(WorldResetService.isDiscardingOldLevels(),
+                "isDiscardingOldLevels 默认值应为 false");
+        helper.assertTrue(WorldResetService.getActivePrecomputed() == null,
+                "getActivePrecomputed 默认值应为 null");
         helper.succeed();
     }
 
@@ -734,15 +844,62 @@ public class ResetGameTests {
         helper.assertTrue(player.getActiveEffects().isEmpty(), label + ": 药水效果应被清除");
     }
 
-    private static List<ClientboundRespawnPacket> drainRespawnPackets(EmbeddedChannel channel) {
-        List<ClientboundRespawnPacket> packets = new ArrayList<>();
+    private static List<Object> drainOutboundPackets(EmbeddedChannel channel) {
+        List<Object> packets = new ArrayList<>();
         Object msg;
         while ((msg = channel.outboundMessages().poll()) != null) {
-            if (msg instanceof ClientboundRespawnPacket respawnPacket) {
-                packets.add(respawnPacket);
-            }
+            packets.add(msg);
         }
         return packets;
+    }
+
+    private static List<ClientboundRespawnPacket> drainRespawnPackets(EmbeddedChannel channel) {
+        return filterPackets(drainOutboundPackets(channel), ClientboundRespawnPacket.class);
+    }
+
+    private static <T> List<T> filterPackets(List<Object> packets, Class<T> type) {
+        List<T> matched = new ArrayList<>();
+        for (Object packet : packets) {
+            if (type.isInstance(packet)) {
+                matched.add(type.cast(packet));
+            }
+        }
+        return matched;
+    }
+
+    private static void assertSpawnChunkBatchSent(GameTestHelper helper, List<Object> packets, String label) {
+        int startIndex = -1;
+        int chunkIndex = -1;
+        int finishIndex = -1;
+        ClientboundChunkBatchFinishedPacket finishedPacket = null;
+        for (int i = 0; i < packets.size(); i++) {
+            Object packet = packets.get(i);
+            if (packet instanceof ClientboundChunkBatchStartPacket && startIndex == -1) {
+                startIndex = i;
+            } else if (packet instanceof ClientboundLevelChunkWithLightPacket && chunkIndex == -1) {
+                chunkIndex = i;
+            } else if (packet instanceof ClientboundChunkBatchFinishedPacket finished && finishIndex == -1) {
+                finishIndex = i;
+                finishedPacket = finished;
+            }
+        }
+        helper.assertTrue(startIndex >= 0, label + ": 应发送 ClientboundChunkBatchStartPacket");
+        helper.assertTrue(chunkIndex >= 0, label + ": 应发送 ClientboundLevelChunkWithLightPacket");
+        helper.assertTrue(finishIndex >= 0, label + ": 应发送 ClientboundChunkBatchFinishedPacket");
+        helper.assertTrue(startIndex < chunkIndex && chunkIndex < finishIndex,
+                label + ": 区块批次包顺序应为 Start -> ChunkWithLight -> Finished");
+        helper.assertValueEqual(finishedPacket.batchSize(), 1,
+                label + ": ClientboundChunkBatchFinishedPacket batchSize 应为 1");
+    }
+
+    private static boolean readKeepAlivePending(ServerCommonPacketListenerImpl listener) {
+        try {
+            Field field = ServerCommonPacketListenerImpl.class.getDeclaredField("keepAlivePending");
+            field.setAccessible(true);
+            return field.getBoolean(listener);
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError("Failed to read keepAlivePending field", exception);
+        }
     }
 
     private static CommandCapture runCommand(MinecraftServer server, String command) {

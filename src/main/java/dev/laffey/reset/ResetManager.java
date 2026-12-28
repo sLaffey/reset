@@ -37,11 +37,14 @@ public final class ResetManager {
         }
         registered = true;
         ServerLifecycleEvents.SERVER_STARTING.register(server -> resetRuntimeState());
+        ServerLifecycleEvents.SERVER_STARTED.register(NextWorldPrecomputer::onServerStarted);
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            NextWorldPrecomputer.onServerStopping();
             if (ResetConfig.get().periodicResetEnabled) {
                 ResetWorldState.get(server).setDirty();
             }
         });
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> NextWorldPrecomputer.onServerStopping());
         ServerTickEvents.END_SERVER_TICK.register(ResetManager::onEndServerTick);
     }
 

@@ -6,7 +6,12 @@
         "MinecraftServerAccessor",
         "PlayerListAccessor",
         "PlayerChunkSenderAccessor",
-        "ServerGamePacketListenerImplAccessor"
+        "ServerGamePacketListenerImplAccessor",
+        "ServerCommonPacketListenerImplAccessor",
+        "ServerChunkCacheMixin",
+        "PersistentEntitySectionManagerMixin",
+        "SavedDataStorageMixin",
+        "ChunkMapMixin"
     ],
     "injectors": {
         "defaultRequire": 1
